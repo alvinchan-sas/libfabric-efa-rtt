@@ -32,11 +32,13 @@ struct Message {
 constexpr size_t kMessageSize = 64;
 //constexpr size_t kTotalMessageCount = 1000000;
 constexpr size_t kTotalMessageCount = 10;
-//constexpr size_t kBufferPoolCapacity = 10000;
-constexpr size_t kBufferPoolCapacity = 5;
+constexpr size_t kBufferPoolCapacity = 10000;
+//constexpr size_t kBufferPoolCapacity = 5;
+constexpr size_t kBufferPoolSlots = 10;
+constexpr size_t kTotalBufferPoolSize = kBufferPoolSlots * kMessageSize;
 constexpr size_t kCompletionQueueReadCount = 16;
 
-constexpr uint32_t kSendDuration = 10000; // 10 seconds
+constexpr uint32_t kSendDurationMs = 10000; // 10 seconds
 constexpr uint32_t kReceiveTimeoutMs = 20000; // 20 seconds
 constexpr uint32_t kSpscQueueSize = 10000;
 
@@ -326,6 +328,7 @@ private:
         hints = fi_allocinfo();
         hints->ep_attr->type = FI_EP_RDM;
         hints->fabric_attr->prov_name = strdup("efa");
+        hints->domain_attr->threading = FI_THREAD_SAFE;
 
         if (auto ret = fi_getinfo(FI_VERSION(2, 0), nullptr, nullptr, 0, hints, &info); ret != 0)
         {
@@ -636,8 +639,12 @@ public:
 		return buffer_pool_.data();
 	}
 	
-	size_t size() const {
-		return buffer_pool_.size();
+    size_t size() const {
+        return buffer_pool_.size();
+    }
+    
+	size_t capacity() const {
+		return MessageCount;
 	}
 };
 
@@ -732,7 +739,7 @@ int serverMain(int argc, char *argv[]) {
     // register memory
     channel.registerMemory(sendBufferPool.data(), sendBufferPool.size());
 	channel.registerMemory(recvBufferPool.data(), recvBufferPool.size());
-    for (size_t i=0; i<kBufferPoolCapacity; ++i) {
+    for (size_t i=0; i<recvBufferPool.capacity(); ++i) {
 		auto data = recvBufferPool.getNext();
         channel.postReceive(recvBufferPool.data(), static_cast<void*>(data));
     }
@@ -838,7 +845,7 @@ int clientMain(int argc, char *argv[]) {
     // register memory
     channel.registerMemory(sendBufferPool.data(), sendBufferPool.size());
 	channel.registerMemory(recvBufferPool.data(), recvBufferPool.size());
-    for (size_t i=0; i<kBufferPoolCapacity; ++i) {
+    for (size_t i=0; i<recvBufferPool.capacity(); ++i) {
 		auto data = recvBufferPool.getNext();
         channel.postReceive(recvBufferPool.data(), static_cast<void*>(data));
     }
@@ -870,11 +877,9 @@ int clientMain(int argc, char *argv[]) {
     });
     
     std::thread recvThread([&done, &channel]() {
-		std::cout << "Started receive thread" << std::endl;
         while (!done.load(std::memory_order_acquire)) {
             channel.pollReceive();
         }
-		std::cout << "Receive thread stopped" << std::endl;
     });
 	
 	// Start send completion thread
@@ -900,6 +905,7 @@ int clientMain(int argc, char *argv[]) {
                 auto sendTs = get_timestamp_ns();
                 std::memcpy(data, &queueTs, sizeof(queueTs));
                 std::memcpy(data + sizeof(queueTs), &sendTs, sizeof(sendTs));
+                
                 //std::cout << "Sending messeage " << sendCount+1 << ": queueTs = " << queueTs << ", sendTs = " << sendTs << std::endl;
                 if (!channel.postSend(server_addr.value(), sendBufferPool.data(), data)) {
                     std::cout << "Error posting data, stop sending" << std::endl;
@@ -916,10 +922,10 @@ int clientMain(int argc, char *argv[]) {
     // Start push thread
     std::thread pushThread([&sendQueue](){
         auto const startTime = std::chrono::steady_clock::now();
-        auto const sendDurationUs = kSendDuration * 1000;
+        auto const sendDurationUs = kSendDurationMs * 1000;
         auto const sleepIntervalUs = sendDurationUs / kTotalMessageCount;
         
-        std::cout << "Starting to send " << kTotalMessageCount << " messages over " << (kSendDuration / 1000) << " seconds" << std::endl;
+        std::cout << "Starting to send " << kTotalMessageCount << " messages over " << (static_cast<double>(kSendDurationMs) / 1000) << " seconds" << std::endl;
         
         for (size_t i=0; i<kTotalMessageCount; ++i) {
             sendQueue.push(get_timestamp_ns());
